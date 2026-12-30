@@ -1,0 +1,115 @@
+name: NOV build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nov-build
+  cancel-in-progress: false
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack NOV zip if it was uploaded
+        run: |
+          zipfile=$(ls NOV*.zip 2>/dev/null | head -n1 || true)
+          if [ -z "$zipfile" ]; then echo "No zip to unpack"; exit 0; fi
+          unzip -q "$zipfile" -d "$RUNNER_TEMP/nov"
+          rm -rf "$RUNNER_TEMP/nov/.github"
+          cp -a "$RUNNER_TEMP/nov/." .
+          rm "$zipfile"
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          git commit -m "Unpack NOV project"
+          git push
+
+  server:
+    needs: unpack
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+        working-directory: server
+      - name: Tests on SQLite
+        run: npm test
+        working-directory: server
+      - name: Tests on PostgreSQL
+        run: npm test
+        working-directory: server
+        env:
+          TEST_DATABASE_URL: postgres://postgres:ci-only@localhost:5432/postgres
+
+  android:
+    needs: server
+    runs-on: ubuntu-latest
+    env:
+      API_URL: ${{ vars.API_URL }}
+      VERSION_CODE: ${{ github.run_number }}
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Keep the same debug signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: nov-debug-keystore
+      - name: Build debug APK
+        run: gradle -p android assembleDebug --no-daemon --stacktrace
+      - name: Build signed release APK
+        if: env.KEYSTORE_BASE64 != ''
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          export KEYSTORE_FILE="$RUNNER_TEMP/nov.keystore"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          gradle -p android assembleRelease --no-daemon
+          rm "$KEYSTORE_FILE"
+      - name: Verify APK exists
+        run: |
+          mkdir dist
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          cp "$apk" dist/NOV-debug.apk
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk dist/NOV-release.apk
+          fi
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NOV-apk
+          path: dist/*.apk
+          if-no-files-found: error
+      - name: Publish APK on the Releases page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" dist/*.apk --title "NOV build ${GITHUB_RUN_NUMBER}" --notes "Automated build"
